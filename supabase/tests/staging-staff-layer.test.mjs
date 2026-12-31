@@ -255,5 +255,132 @@ ok(svcRow.rows[0].kind === 'GROOMING' && svcRow.rows[0].grooming === true &&
    svcRow.rows[0].staffRole === 'GROOMER' && svcRow.rows[0].role === 'GROOMER',
   'new service carries mobile kind/grooming/staffRole');
 
+// Announcement -> mobile notification fan-out (migration 13)
+const CUSTOMER2 = '88888888-8888-8888-8888-888888888888';
+const DISABLED = '77777777-7777-7777-7777-777777777777';
+await db.exec(`
+  insert into auth.users values
+    ('${CUSTOMER2}','owner2@staging.test'),
+    ('${DISABLED}','disabled@staging.test');
+  insert into public."Client"
+    (id,name,phone,"phoneDigits","authUserId","customerId","joinedAt",
+     "createdAt","updatedAt","disabledAt")
+    values
+    ('c2','Jose Owner','0918','63918','${CUSTOMER2}','cust-2',now(),now(),now(),null),
+    ('c3','No App','0919','63919',null,null,now(),now(),now(),null),
+    ('c4','Disabled Owner','0920','63920','${DISABLED}','cust-4',now(),now(),now(),now());
+`);
+const notifCount = async (annId) => (await db.query(
+  `select count(*)::int n from public."CustomerNotification"
+    where kind='announcement' and params->>'announcementId'='${annId}'`
+)).rows[0].n;
+const notifClients = async (annId) => (await db.query(
+  `select "clientId" from public."CustomerNotification"
+    where kind='announcement' and params->>'announcementId'='${annId}'
+    order by "clientId"`)).rows.map((r) => r.clientId);
+
+// Backfill: pre-existing SENT APP_USERS announcement (ann-existing)
+// fanned out at migration time, when only c1 was deliverable.
+ok(await notifCount('ann-existing') === 1 &&
+   JSON.stringify(await notifClients('ann-existing')) === '["c1"]',
+  'backfill creates notification for existing SENT announcement');
+const backfillRow = await db.query(
+  `select route, "sourceRef", params from public."CustomerNotification"
+    where params->>'announcementId'='ann-existing'`);
+ok(backfillRow.rows[0].route === '/announcements' &&
+   backfillRow.rows[0].sourceRef === 'announcement:ann-existing:c1' &&
+   backfillRow.rows[0].params.title === 'Welcome' &&
+   backfillRow.rows[0].params.label === 'Welcome',
+  'backfill row shape (route/sourceRef/params)');
+
+// Draft + scheduled create nothing; send ALL -> deliverable clients only
+const fanDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"Fanout test","body":"Hello app","audience":"all","channel":"in-app"}'::jsonb) as v`);
+const fanId = fanDraft.rows[0].v.id;
+ok(await notifCount(fanId) === 0, 'draft creates no notifications');
+await as('authenticated', ADMIN,
+  `select public.schedule_announcement('${fanId}',
+     '{"at":"2027-01-02T09:00"}'::jsonb) as v`);
+ok(await notifCount(fanId) === 0, 'scheduled creates no notifications');
+await as('authenticated', ADMIN,
+  `select public.unschedule_announcement('${fanId}') as v`);
+await as('authenticated', ADMIN,
+  `select public.send_announcement('${fanId}') as v`);
+ok(JSON.stringify(await notifClients(fanId)) === '["c1","c2"]',
+  'send ALL notifies deliverable clients only (no-auth/disabled excluded)');
+// Own-only visibility through RLS
+const ownNotif = await as('authenticated', CUSTOMER,
+  `select params->>'title' title from public."CustomerNotification"
+    where kind='announcement' and params->>'announcementId'='${fanId}'`);
+ok(ownNotif.rows.length === 1 && ownNotif.rows[0].title === 'Fanout test',
+  'customer reads own announcement notification');
+const otherNotif = await as('authenticated', CUSTOMER,
+  `select id from public."CustomerNotification" where "clientId"='c2'`);
+ok(otherNotif.rows.length === 0,
+  'customer cannot read another client notification');
+// Dedupe + params refresh on edit while SENT, readAt preserved
+await db.exec(`update public."CustomerNotification" set "readAt"=now()
+  where params->>'announcementId'='${fanId}' and "clientId"='c1'`);
+await db.exec(`update public."Announcement" set title='Fanout test v2'
+  where id='${fanId}'`);
+ok(await notifCount(fanId) === 2, 're-trigger does not duplicate rows');
+const edited = await db.query(
+  `select params->>'title' title, "readAt" is not null as was_read
+     from public."CustomerNotification"
+    where params->>'announcementId'='${fanId}' and "clientId"='c1'`);
+ok(edited.rows[0].title === 'Fanout test v2' && edited.rows[0].was_read,
+  'edit while SENT refreshes params, preserves readAt');
+// Undo removes, re-send recreates fresh, delete removes
+await as('authenticated', ADMIN,
+  `select public.undo_send_announcement('${fanId}') as v`);
+ok(await notifCount(fanId) === 0, 'undo removes fan-out rows');
+await as('authenticated', ADMIN,
+  `select public.send_announcement('${fanId}') as v`);
+ok(await notifCount(fanId) === 2, 're-send recreates fan-out rows');
+await db.exec(`delete from public."Announcement" where id='${fanId}'`);
+ok(await notifCount(fanId) === 0, 'delete removes fan-out rows');
+// APP_USERS = app-account holders (deliverable set)
+const appDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"App only","body":"For app users","audience":"app-users","channel":"in-app"}'::jsonb) as v`);
+const appId = appDraft.rows[0].v.id;
+await as('authenticated', ADMIN,
+  `select public.send_announcement('${appId}') as v`);
+ok(JSON.stringify(await notifClients(appId)) === '["c1","c2"]',
+  'send APP_USERS notifies app-account clients');
+await as('authenticated', ADMIN,
+  `select public.undo_send_announcement('${appId}') as v`);
+await as('authenticated', ADMIN,
+  `select public.delete_announcement('${appId}') as v`);
+// AWAITING_PICKUP mirrors audience-count logic (READY_FOR_PICKUP orders)
+await db.exec(`update public."Order" set status='READY_FOR_PICKUP'
+  where id='ord1'`);
+const pickDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"Pickup ready","body":"Come get it","audience":"awaiting-pickup","channel":"in-app"}'::jsonb) as v`);
+const pickId = pickDraft.rows[0].v.id;
+await as('authenticated', ADMIN,
+  `select public.send_announcement('${pickId}') as v`);
+ok(JSON.stringify(await notifClients(pickId)) === '["c1"]',
+  'send AWAITING_PICKUP notifies pickup clients only');
+await as('authenticated', ADMIN,
+  `select public.undo_send_announcement('${pickId}') as v`);
+await as('authenticated', ADMIN,
+  `select public.delete_announcement('${pickId}') as v`);
+// Non-IN_APP channel sends without mobile notifications
+const smsDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"SMS only","body":"Text blast","audience":"all","channel":"sms"}'::jsonb) as v`);
+const smsId = smsDraft.rows[0].v.id;
+await as('authenticated', ADMIN,
+  `select public.send_announcement('${smsId}') as v`);
+ok(await notifCount(smsId) === 0,
+  'non-IN_APP channel creates no mobile notifications');
+await as('authenticated', ADMIN,
+  `select public.undo_send_announcement('${smsId}') as v`);
+await as('authenticated', ADMIN,
+  `select public.delete_announcement('${smsId}') as v`);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

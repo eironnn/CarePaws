@@ -24,6 +24,26 @@ Production untouched (deployment + counts verified). Next:
 Lester sets Super Admin password via link, signs in on staging
 website, sends announcement (App users), checks mobile app.
 
+Update 2026-12-31 ~22:39 +08: Lester sent "Test ni lester"
+(SENT, ALL, IN_APP) from the staging website, then approved
+announcement → mobile notification fan-out. Migration 13
+(`20270101001300_staging_13_announcement_notification_fanout.sql`)
+applied to staging only: trigger on Announcement creates one
+`CustomerNotification` (kind `announcement`, route
+`/announcements`, per-client `sourceRef` dedupe, params with
+title/body) per deliverable client (auth account, not disabled)
+when SENT + IN_APP; undo/delete removes rows; draft/scheduled
+and non-IN_APP channels create none. Backfill created 52 rows
+for "Test ni lester" (ALL) and 52 for the existing "Hi"
+(APP_USERS) — 52 of 69 clients are deliverable (68 with auth
+accounts, 17 disabled). Tests 72/72. Simulated customer session
+reads own 2 announcement notifications, others 0; re-sync
+idempotent; production untouched. Caveat: whether the mobile
+app renders the `announcement` kind is unverified — rows exist
+with title/body params and realtime is on, but a kind-filtering
+app would need an update to display them. Next: Lester checks
+the app notification list for "Test ni lester" (refresh vs live).
+
 ## What already exists (checked 2026-12-31)
 
 Two Supabase projects on the account, both Tokyo, both healthy:

@@ -216,7 +216,11 @@ create table public."CustomerNotification" (
   "sourceRef" text,
   "readAt" timestamp with time zone,
   "createdAt" timestamp with time zone default now() not null,
-  constraint "CustomerNotification_pkey" PRIMARY KEY (id)
+  constraint "CustomerNotification_pkey" PRIMARY KEY (id),
+  constraint "CustomerNotification_sourceRef_key" UNIQUE ("sourceRef"),
+  constraint "CustomerNotification_kind_check"
+    CHECK (kind = ANY (ARRAY['appointment','reservation','chat',
+                             'reminder','record','announcement']))
 );
 alter table public."CustomerNotification" enable row level security;
 create table public."DayClose" (

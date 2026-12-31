@@ -8,6 +8,13 @@ transaction: draft invisible → SENT APP_USERS visible to customer
 session → undo → delete). Remaining §7: Lester's real website
 send + mobile app check. Production untouched throughout.
 
+Update 2026-12-31 ~22:39 +08: migration 13 (announcement →
+mobile notification fan-out) applied to staging on Lester's
+approval, backfill 52 + 52 rows for the two SENT announcements,
+tests 72/72, simulated customer session verified own-only
+visibility. Remaining: Lester confirms the notification renders
+in the mobile app (kind `announcement` rendering unverified).
+
 Primary proof test: staff sends an announcement on the staging
 website → it appears in the mobile app. Booking is a secondary
 regression check.
