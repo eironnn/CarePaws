@@ -122,3 +122,49 @@ SMS/email/push: not delivered. Product photo upload: absent.
 invite-staff in staging: not deployed. Mobile registration:
 sign-ups disabled, edge-function dependent. Announcement kind
 rendering in app: unverified (rows + realtime ready).
+
+## Fix batch applied 2026-12-31 late (Lester: "do it, fix it now")
+
+Migrations 15–18 applied to carepaws-staging, tests 139/139,
+staging website redeployed (branch staging/carepaws-connect).
+Verdict changes:
+
+- #2 Staff invite: **Connected (staging)** — invite-staff Edge
+  Function deployed to staging (verify_jwt on, redirect/CORS
+  secrets set), website invite/resend/revoke/deactivate/reactivate
+  wired to it; throwaway invitee end-to-end (invite → accept link →
+  set password → activate → profile ACTIVE), then cleaned up.
+  Production code still has the old wiring — port needs Lester's
+  approval (function already deployed in production).
+- #7 Appointment cross-surface: **Connected** — mobile
+  booking/cancel/reschedule create staff bell rows; staff-created
+  appointments notify the customer on creation.
+- #10 Medical records: **Connected** — releasedAt stamped on
+  create (visit notes/labs/timeline), existing rows backfilled,
+  customer `record` notification on release.
+- #16 Inbox: **Connected** — customer message sets thread unread +
+  staff bell.
+- #18 Orders: reservation bell + expire_reservations cron
+  (*/5) added; totalCentavos gap remains.
+- #23 Announcement scheduling: **Connected** — send_due_announcements
+  cron every minute (Asia/Manila wall-time semantics), fan-out +
+  undo verified.
+- #27 Clinic notifications: **Connected** for mobile-originated
+  booking/cancel/reschedule/reservation/chat/feedback/triage.
+- #31 Presence/directory: **Connected** — staff_heartbeat_me()
+  callable by authenticated staff (website heartbeats every 60s),
+  directory sourced from ACTIVE DOCTOR/STAFF_GROOMER profiles.
+- #32 Feedback: staff bell added (reply/ack still absent).
+- Product visibility (Lester's tapped option): website-added
+  products now customerVisible=true by default and appear in
+  customer_products; pre-existing hidden products untouched
+  (his "Lester" product had not been re-added yet at fix time).
+  Staging-only: production has no customerVisible column.
+
+Still partial/not connected: #4 registration provisioning, #8
+waitlist SMS, #11 pet photo approval, #13/#14 triage outcomes/AI,
+#15 AI knowledge UI, #19 invoices untested with data, #20 promos,
+#24 SMS/email/push delivery, #28 templates sending, #33 help/
+offers/app-release management, #35 realtime coverage, #36 storage
+limits. App-side rendering of announcement/record kinds remains
+unverified.

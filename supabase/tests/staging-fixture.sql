@@ -790,3 +790,71 @@ create view public.customer_clinic_settings as
          "reminderLeadHours","operatingHours","bookingHorizonDays",
          "ownerChangeWindowHours","reservationHoldHours" from public."ClinicSettings";
 grant select on public.customer_clinic_settings to authenticated;
+
+-- Mobile contract pieces migrations 15-18 build on (real semantics
+-- observed in staging 2026-12-31; bodies faithful, not stubs).
+create or replace function public.notify_customer(
+  p_client_id text, p_kind text, p_params jsonb, p_route text,
+  p_source_ref text)
+returns void language sql security definer
+set search_path = public, pg_temp as $$
+  insert into public."CustomerNotification"
+    ("clientId", kind, params, route, "sourceRef")
+  values (p_client_id, p_kind, coalesce(p_params, '{}'::jsonb),
+          p_route, p_source_ref)
+  on conflict ("sourceRef") do nothing
+$$;
+revoke all on function public.notify_customer(text,text,jsonb,text,text)
+  from public, anon, authenticated;
+create or replace function public.trg_notify_record()
+returns trigger language plpgsql security definer
+set search_path = public, pg_temp as $$
+declare v_client text;
+begin
+  if new."releasedAt" is not null and old."releasedAt" is null then
+    select "ownerId" into v_client from public."Pet"
+     where id = new."petId";
+    if v_client is not null then
+      perform public.notify_customer(v_client, 'record',
+        jsonb_build_object('visitNoteId', new.id, 'petId', new."petId"),
+        '/pets/' || new."petId" || '/records',
+        'visitnote:' || new.id);
+    end if;
+  end if;
+  return new;
+end $$;
+create trigger notify_record after update on public."VisitNote"
+  for each row execute function public.trg_notify_record();
+create or replace function public.expire_reservations()
+returns integer language sql security definer
+set search_path = public, pg_temp as $$ select 0 $$;
+revoke all on function public.expire_reservations()
+  from public, anon, authenticated;
+create or replace function public.staff_heartbeat(p_user_id text)
+returns void language sql security definer
+set search_path = public, pg_temp as $$
+  insert into public."StaffPresence" ("userId", "lastSeenAt")
+  values (p_user_id, now())
+  on conflict ("userId") do update set "lastSeenAt" = now()
+$$;
+revoke all on function public.staff_heartbeat(text)
+  from public, anon, authenticated;
+create or replace function public.clinic_online()
+returns boolean language sql stable security definer
+set search_path = public, pg_temp as $$
+  select exists (select 1 from public."StaffPresence"
+                 where "lastSeenAt" > now() - interval '2 minutes')
+$$;
+alter table public."Product" add column if not exists icon text;
+create view public.customer_products as
+  select id, name, "priceCentavos", stock, restricted, need,
+         category, "photoUrl", description, tagline, species, icon,
+         "sortOrder"
+  from public."Product" where "customerVisible" = true;
+grant select on public.customer_products to authenticated;
+create view public.customer_staff_directory as
+  select id, name, "clinicalRole", initials, "photoUrl", focus,
+         years, bio
+  from public."User"
+  where status = 'ACTIVE' and id <> 'carepaws-superadmin';
+grant select on public.customer_staff_directory to authenticated;

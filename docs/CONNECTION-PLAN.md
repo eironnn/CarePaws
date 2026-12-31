@@ -141,3 +141,11 @@ shows on the staging website.
 - Note: staging uses the 2nd free-plan Supabase slot, so
   PresyoCheck/BantayBaha cannot start on Supabase until a slot
   frees up.
+
+- 2026-12-31 late fix batch (migrations 15–18): mobile→staff
+  notifications, invite flow, medical release, scheduled
+  announcements, reservation expiry + presence crons/heartbeat,
+  website products visible in mobile shop by default. See
+  CONNECTIVITY-AUDIT.md "Fix batch applied" for verdict changes.
+  Production port of the website wiring + DB triggers is a
+  separate Lester-approved step; production untouched.

@@ -446,5 +446,248 @@ ok((await db.query(
   `select need from public."Product" where id='prod-direct'`
 )).rows[0].need === 'grooming', 'direct insert need normalized by trigger');
 
+// ---- Migration 15: mobile -> staff notifications -------------------
+// Simulate mobile writes: postgres role (RPC definer path) with the
+// customer's auth.uid() present, exactly as book_appointment /
+// reserve_order / chat inserts run.
+async function asUid(uid, sql) {
+  await db.exec(`set test.uid = '${uid}';`);
+  try { const r = await db.query(sql); return { rows: r.rows }; }
+  catch (e) { return { error: e.message }; }
+  finally { await db.exec(`set test.uid = '';`); }
+}
+const clinicNotif = async (dedupe) => (await db.query(
+  `select kind::text kind, title, href, urgent, "recipientRole"::text rr
+     from public."ClinicNotification" where "dedupeKey"='${dedupe}'`)).rows;
+
+await asUid(CUSTOMER, `insert into public."Appointment"
+  (id,"petId","serviceId","serviceName","serviceKind","staffId",start,
+   "durationMinutes",status,price,"sickPet","bookedByClientId",
+   "createdAt","updatedAt")
+  values ('appt-mobile','p1','svc-check','Health Checkup','CLINICAL',
+   'legacy-doctor', now()+interval '2 days',30,'REQUEST_PENDING',650,
+   false,'c1',now(),now())`);
+let cn = await clinicNotif('mobile-booking:appt-mobile');
+ok(cn.length === 1 && cn[0].kind === 'BOOKING' && cn[0].href === '/bookings'
+   && cn[0].title.includes('Biscuit'),
+  'mobile booking creates staff BOOKING bell');
+// dedupe: re-fire update with same dedupe via cancel+cancel
+await asUid(CUSTOMER, `update public."Appointment"
+  set status='CANCELLED' where id='appt-mobile'`);
+cn = await clinicNotif('mobile-booking-cancelled:appt-mobile');
+ok(cn.length === 1, 'customer cancel creates staff bell');
+await asUid(CUSTOMER, `update public."Appointment"
+  set status='CANCELLED' where id='appt-mobile'`);
+ok((await clinicNotif('mobile-booking-cancelled:appt-mobile')).length === 1,
+  'cancel bell deduped');
+// reschedule
+await asUid(CUSTOMER, `insert into public."Appointment"
+  (id,"petId","serviceId","serviceName","serviceKind","staffId",start,
+   "durationMinutes",status,price,"sickPet","bookedByClientId",
+   "createdAt","updatedAt")
+  values ('appt-mobile2','p1','svc-groom','Grooming','GROOMING',
+   'legacy-staff', now()+interval '3 days',60,'BOOKED',800,
+   false,'c1',now(),now())`);
+cn = await clinicNotif('mobile-booking:appt-mobile2');
+ok(cn.length === 1 && cn[0].rr === 'STAFF_GROOMER',
+  'grooming booking bell addressed to STAFF_GROOMER');
+await asUid(CUSTOMER, `update public."Appointment"
+  set start=start+interval '1 day' where id='appt-mobile2'`);
+ok((await db.query(`select count(*)::int n from public."ClinicNotification"
+  where event='mobile-booking-rescheduled' and "sourceRef"='appointment:appt-mobile2'`)).rows[0].n === 1,
+  'customer reschedule creates staff bell');
+// staff action does NOT echo as mobile event
+await asUid(ADMIN, `update public."Appointment"
+  set status='CANCELLED' where id='appt-mobile2'`);
+ok((await clinicNotif('mobile-booking-cancelled:appt-mobile2')).length === 0,
+  'staff cancel creates no mobile bell');
+// reservation
+await asUid(CUSTOMER, `insert into public."Order"
+  (id,"placedAt",status,"pickupCode",method,"clientId","cancelRestocked",
+   "createdAt","updatedAt")
+  values ('ord-mobile',now(),'PENDING_PAYMENT','PC-9999','CASH','c1',
+   false,now(),now())`);
+cn = await clinicNotif('mobile-reservation:ord-mobile');
+ok(cn.length === 1 && cn[0].kind === 'ORDER' && cn[0].href === '/orders',
+  'mobile reservation creates staff ORDER bell');
+// chat + unread
+await asUid(CUSTOMER, `insert into public."Thread"
+  (id,title,subtitle,unread,"petId","createdAt","updatedAt","clientId")
+  values ('th1','Biscuit chat','',false,'p1',now(),now(),'c1')`);
+ok((await db.query(`select unread from public."Thread" where id='th1'`))
+  .rows[0].unread === true, 'customer thread starts unread for staff');
+await db.exec(`update public."Thread" set unread=false where id='th1'`);
+await asUid(CUSTOMER, `insert into public."ThreadMessage"
+  (id,"threadId",author,text,at,kind,"sentByMe","createdAt","authorClientId")
+  values ('msg1','th1','CUSTOMER','Is Biscuit ok?',now(),'TEXT',false,now(),'c1')`);
+cn = await clinicNotif('mobile-chat:msg1');
+ok(cn.length === 1 && cn[0].kind === 'INBOX' && cn[0].href === '/inbox',
+  'customer chat message creates staff INBOX bell');
+ok((await db.query(`select unread from public."Thread" where id='th1'`))
+  .rows[0].unread === true, 'customer message sets thread unread');
+// feedback + triage
+await asUid(CUSTOMER, `insert into public."Feedback"
+  (id,"ownerId","petName",rating,comment,"createdAt")
+  values ('fb1','c1','Biscuit',5,'Great care',now())`);
+cn = await clinicNotif('mobile-feedback:fb1');
+ok(cn.length === 1 && cn[0].href === '/analytics',
+  'feedback creates staff bell');
+await asUid(CUSTOMER, `insert into public."TriageCase"
+  (id,"petId",summary,urgency,recommendation,route,"reviewStatus",
+   "createdAt","updatedAt","clientId")
+  values ('tc1','p1','Not eating','URGENT','Come in','EMERGENCY','NEW',
+   now(),now(),'c1')`);
+cn = await clinicNotif('mobile-triage:tc1');
+ok(cn.length === 1 && cn[0].kind === 'TRIAGE' && cn[0].urgent === true,
+  'urgent mobile triage creates urgent staff bell');
+// customer cannot forge staff notifications
+const forge = await as('authenticated', CUSTOMER,
+  `insert into public."ClinicNotification"
+     (id,kind,title,body,href) values ('x','BOOKING','fake','fake','/')`);
+ok(!!forge.error, 'customer cannot insert ClinicNotification directly');
+const forgeFn = await as('authenticated', CUSTOMER,
+  `select public._clinic_notify_mobile('BOOKING','f','f','/',false,'e','d','s')`);
+ok(!!forgeFn.error, 'customer cannot call notify helper');
+// staff-created appointment notifies customer on creation
+const staffAppt = await as('authenticated', ADMIN,
+  `select public.create_appointment(
+     '{"petId":"p1","serviceId":"svc-check","staffId":"legacy-doctor",
+       "start":"2030-01-05T10:00:00"}'::jsonb) as v`);
+ok(!staffAppt.error, 'staff creates appointment' + (staffAppt.error ?? ''));
+const staffApptId = staffAppt.rows[0].v.appointment?.id
+  ?? staffAppt.rows[0].v.id;
+ok((await db.query(`select count(*)::int n
+  from public."CustomerNotification"
+  where kind='appointment' and "clientId"='c1'
+    and params->>'appointmentId'='${staffApptId}'`)).rows[0].n === 1,
+  'staff-created appointment notifies customer immediately');
+
+// ---- Migration 16: medical release + product visibility ------------
+const note = await as('authenticated', DOCTOR,
+  `select public.add_visit_note('p1',
+     '{"date":"2026-12-31","subjective":"Lethargic",
+       "assessment":"Dehydration","plan":"Fluids"}'::jsonb) as v`);
+ok(!note.error, 'doctor adds visit note' + (note.error ?? ''));
+const noteRow = await db.query(
+  `select "releasedAt" is not null rel from public."VisitNote"
+    where "petId"='p1' order by "createdAt" desc limit 1`);
+ok(noteRow.rows[0].rel === true, 'visit note releasedAt set on create');
+const custNotes = await as('authenticated', CUSTOMER,
+  `select id from public."VisitNote" where "petId"='p1'`);
+ok(custNotes.rows.length >= 1, 'customer can read released visit note');
+ok((await db.query(`select count(*)::int n
+  from public."CustomerNotification"
+  where kind='record' and "clientId"='c1'
+    and "sourceRef" like 'visitnote:%'`)).rows[0].n === 1,
+  'visit note release sends customer record notification');
+const lab = await as('authenticated', DOCTOR,
+  `select public.add_medical_record('p1','lab-results',
+     '{"name":"CBC","date":"2026-12-31","result":"Normal","flag":"NORMAL"}'::jsonb) as v`);
+ok(!lab.error, 'doctor adds lab result' + (lab.error ?? ''));
+ok((await db.query(`select "releasedAt" is not null rel
+  from public."LabResult" where "petId"='p1'`)).rows[0].rel === true,
+  'lab releasedAt set on create');
+ok((await as('authenticated', CUSTOMER,
+  `select id from public."LabResult" where "petId"='p1'`)).rows.length === 1,
+  'customer can read released lab');
+ok((await db.query(`select count(*)::int n
+  from public."CustomerNotification"
+  where kind='record' and "sourceRef" like 'labresult:%'`)).rows[0].n === 1,
+  'lab release sends customer record notification');
+const tl = await as('authenticated', DOCTOR,
+  `select public.add_medical_record('p1','timeline-entries',
+     '{"date":"2026-12-31","title":"Checkup","detail":"All good"}'::jsonb) as v`);
+ok(!tl.error, 'doctor adds timeline entry' + (tl.error ?? ''));
+ok((await as('authenticated', CUSTOMER,
+  `select id from public."TimelineEntry" where "petId"='p1'`)).rows.length === 1,
+  'customer can read released timeline entry');
+// website-added product visible in mobile shop by default
+const visProd = await as('authenticated', ADMIN,
+  `select public.add_product(
+     '{"name":"Visible Shampoo","need":"Grooming","category":"shampoo & grooming","price":200,"stock":5}'::jsonb) as v`);
+ok(!visProd.error, 'staff adds product' + (visProd.error ?? ''));
+const visId = visProd.rows[0].v.product.id;
+ok((await db.query(`select "customerVisible" v from public."Product"
+  where id='${visId}'`)).rows[0].v === true,
+  'website-added product customerVisible=true');
+ok((await as('authenticated', CUSTOMER,
+  `select id from public.customer_products where id='${visId}'`))
+  .rows.length === 1, 'website product appears in customer_products');
+await db.exec(`insert into public."Product"
+  (id,name,"priceCentavos",stock,restricted,need,category,"createdAt","updatedAt")
+  values ('prod-svc','Service Insert',100,1,false,'all','x',now(),now())`);
+ok((await db.query(`select "customerVisible" v from public."Product"
+  where id='prod-svc'`)).rows[0].v === false,
+  'non-staff insert keeps explicit (hidden) visibility');
+
+// ---- Migration 17: scheduled announcements -------------------------
+const schedDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"Due soon","body":"b","audience":"all","channel":"in-app"}'::jsonb) as v`);
+const schedId = schedDraft.rows[0].v.id;
+await db.exec(`update public."Announcement"
+  set status='SCHEDULED',
+      "scheduledFor"=to_char(now() at time zone 'Asia/Manila'
+        - interval '1 minute','YYYY-MM-DD"T"HH24:MI:SS')
+  where id='${schedId}'`);
+const futureDraft = await as('authenticated', ADMIN,
+  `select public.save_announcement_draft(
+     '{"title":"Future","body":"b","audience":"all","channel":"in-app"}'::jsonb) as v`);
+const futureId = futureDraft.rows[0].v.id;
+await db.exec(`update public."Announcement"
+  set status='SCHEDULED',
+      "scheduledFor"=to_char(now() at time zone 'Asia/Manila'
+        + interval '1 day','YYYY-MM-DD"T"HH24:MI:SS')
+  where id='${futureId}'`);
+const dueRun = await db.query(
+  `select public.send_due_announcements() as n`);
+ok(dueRun.rows[0].n === 1, 'due sender sends exactly the due one');
+ok((await db.query(`select status::text s,"sentAt" is not null sent
+  from public."Announcement" where id='${schedId}'`)).rows[0].s === 'SENT',
+  'due announcement now SENT');
+ok((await db.query(`select status::text s from public."Announcement"
+  where id='${futureId}'`)).rows[0].s === 'SCHEDULED',
+  'not-yet-due announcement stays SCHEDULED');
+ok((await db.query(`select count(*)::int n
+  from public."CustomerNotification"
+  where params->>'announcementId'='${schedId}'`)).rows[0].n >= 1,
+  'scheduled send fans out customer notifications');
+ok((await clinicNotif(`announcement:sent:${schedId}`)).length === 1,
+  'scheduled send creates staff bell (undo-retractable dedupe)');
+const dueRun2 = await db.query(
+  `select public.send_due_announcements() as n`);
+ok(dueRun2.rows[0].n === 0, 'due sender idempotent on re-run');
+const undoSched = await as('authenticated', ADMIN,
+  `select public.undo_send_announcement('${schedId}') as v`);
+ok(!undoSched.error, 'undo still works after scheduled send');
+ok((await db.query(`select count(*)::int n
+  from public."CustomerNotification"
+  where params->>'announcementId'='${schedId}'`)).rows[0].n === 0,
+  'undo retracts scheduled-send notifications');
+const custDue = await as('authenticated', CUSTOMER,
+  `select public.send_due_announcements()`);
+ok(!!custDue.error, 'customer cannot run due sender');
+
+// ---- Migration 18: presence + directory ----------------------------
+const hb = await as('authenticated', DOCTOR,
+  `select public.staff_heartbeat_me() as v`);
+ok(!hb.error && hb.rows[0].v === true, 'staff heartbeat succeeds');
+ok((await db.query(`select "userId" from public."StaffPresence"`))
+  .rows.some((r) => r.userId === 'legacy-doctor'),
+  'presence keyed by legacy user id');
+ok((await db.query(`select public.clinic_online() as v`)).rows[0].v === true,
+  'clinic_online true after heartbeat');
+const hbCust = await as('authenticated', CUSTOMER,
+  `select public.staff_heartbeat_me() as v`);
+ok(!hbCust.error && hbCust.rows[0].v === false,
+  'customer heartbeat refused (no profile)');
+const dir = await as('authenticated', CUSTOMER,
+  `select id, name, "clinicalRole"::text cr
+     from public.customer_staff_directory order by name`);
+ok(dir.rows.some((r) => r.id === 'legacy-doctor' && r.cr === 'VET'),
+  'directory shows doctor from profile');
+ok(dir.rows.filter((r) => r.id === 'legacy-doctor').length === 1,
+  'directory does not duplicate legacy+profile rows');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

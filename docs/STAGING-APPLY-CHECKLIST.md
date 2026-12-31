@@ -223,3 +223,20 @@ no other staff-RPC landmine (see migration header). Tests 90/90.
 Note: staff-added products default `customerVisible=false`, so
 they do not appear in the mobile shop (`customer_products` view)
 until visibility is flipped — behavior unchanged, decision pending.
+
+## Post-apply fix batch: migrations 15–18 (2026-12-31 late)
+
+- 15 mobile→staff ClinicNotification triggers (booking/cancel/
+  reschedule/reservation/chat+unread/feedback/triage; deduped,
+  exception-safe, customers cannot forge) + staff-created
+  appointment customer notification on creation.
+- 16 medical release on create + backfill + customer `record`
+  notifications; website-added products customerVisible=true.
+- 17 send_due_announcements() + pg_cron every minute;
+  expire_reservations cron every 5 minutes.
+- 18 staff_heartbeat_me() for authenticated staff; directory from
+  profiles. Website: invite-staff Edge Function deployed to
+  staging + invite/resend/revoke/deactivate/reactivate wired to
+  it + 60s presence heartbeat (staging branch only, never merge
+  to production). Tests: PGlite 139/139, dashboard 444/444,
+  invite-staff unit 19/19, throwaway invite E2E cleaned up.
