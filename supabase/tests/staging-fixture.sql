@@ -419,7 +419,12 @@ create table public."Product" (
   "species" text[] default '{}'::text[] not null,
   "icon" text,
   "sortOrder" integer default 0 not null,
-  constraint "Product_pkey" PRIMARY KEY (id)
+  constraint "Product_pkey" PRIMARY KEY (id),
+  constraint "Product_need_check"
+    CHECK (need = ANY (ARRAY['food','medicine','grooming','toy',
+                             'accessory','all'])),
+  constraint "Product_species_check"
+    CHECK (species <@ ARRAY['DOG','CAT','dog','cat'])
 );
 alter table public."Product" enable row level security;
 create table public."ProductBatch" (

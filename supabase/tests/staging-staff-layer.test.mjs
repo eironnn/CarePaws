@@ -382,5 +382,69 @@ await as('authenticated', ADMIN,
 await as('authenticated', ADMIN,
   `select public.delete_announcement('${smsId}') as v`);
 
+// Product.need normalization (migration 14): website sends legacy
+// capitalized labels, staging mobile constraint wants lowercase.
+// Lester's exact failing input first.
+const lester = await as('authenticated', ADMIN,
+  `select public.add_product(
+     '{"name":"Lester","need":"Food","category":"food","price":150,"stock":10,"expiry":"2027-12-15"}'::jsonb) as v`);
+ok(!lester.error && lester.rows[0].v.ok !== false,
+  'add_product Lester/Food succeeds' + (lester.error ?? ''));
+const lesterId = lester.rows[0].v.product.id;
+const lesterRow = await db.query(
+  `select need, category, "priceCentavos", stock, "customerVisible"
+     from public."Product" where id='${lesterId}'`);
+ok(lesterRow.rows[0].need === 'food' &&
+   lesterRow.rows[0].category === 'food' &&
+   lesterRow.rows[0].priceCentavos === 15000 &&
+   lesterRow.rows[0].stock === 10,
+  'stored need normalized to food, category/price/stock intact');
+ok(lester.rows[0].v.product.need === 'Food',
+  '_product_json maps need back to legacy label Food');
+const lesterBatch = await db.query(
+  `select expiry, qty from public."ProductBatch"
+    where "productId"='${lesterId}'`);
+ok(lesterBatch.rows.length === 1 &&
+   String(lesterBatch.rows[0].expiry).startsWith('2027-12-15') &&
+   lesterBatch.rows[0].qty === 10,
+  'expiry batch created for Lester product');
+// Every website label mapping via add_product
+for (const [label, stored] of [
+  ['Medicine', 'medicine'], ['Grooming', 'grooming'],
+  ['Toys', 'toy'], ['Accessories', 'accessory'],
+  ['Toy', 'toy'], ['Accessory', 'accessory'],
+  [' FOOD ', 'food'], ['all', 'all'], ['Whatever', 'all'],
+]) {
+  const r = await as('authenticated', ADMIN,
+    `select public.add_product(
+       '{"name":"Map ${label}","need":"${label}","category":"food","price":10,"stock":1}'::jsonb) as v`);
+  const row = await db.query(
+    `select need from public."Product" where id='${r.rows[0].v.product.id}'`);
+  ok(!r.error && row.rows[0].need === stored,
+    `add_product need '${label}' stored as '${stored}'`);
+}
+// update_product path likewise
+const upd = await as('authenticated', ADMIN,
+  `select public.update_product('${lesterId}',
+     '{"need":"Toys","category":"toys"}'::jsonb) as v`);
+ok(!upd.error && upd.rows[0].v.product.need === 'Toys',
+  'update_product Toys succeeds, label echoed' + (upd.error ?? ''));
+ok((await db.query(
+  `select need from public."Product" where id='${lesterId}'`
+)).rows[0].need === 'toy', 'update_product stored need toy');
+const updUnknown = await as('authenticated', ADMIN,
+  `select public.update_product('${lesterId}',
+     '{"need":"Bogus"}'::jsonb) as v`);
+ok(!updUnknown.error && (await db.query(
+  `select need from public."Product" where id='${lesterId}'`
+)).rows[0].need === 'all', 'update_product unknown need stored as all');
+// Direct SQL write path also normalized by trigger
+await db.exec(`insert into public."Product"
+  (id,name,"priceCentavos",stock,restricted,need,category,"createdAt","updatedAt")
+  values ('prod-direct','Direct',100,1,false,'Grooming','shampoo & grooming',now(),now())`);
+ok((await db.query(
+  `select need from public."Product" where id='prod-direct'`
+)).rows[0].need === 'grooming', 'direct insert need normalized by trigger');
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

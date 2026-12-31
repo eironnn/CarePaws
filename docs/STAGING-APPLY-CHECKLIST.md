@@ -209,3 +209,17 @@ optional 12 realtime yes/no), provision the 3 staff accounts
 (+ Super Admin yes/no), and deploy the staging website branch.
 Captcha stays off in staging unless he confirms the mobile app
 sends Turnstile tokens.
+
+## Post-apply fix: Product.need normalization (migration 14)
+
+Applied 2026-12-31 after Lester hit `Product_need_check` adding a
+product on the staging website: staging constrains `Product.need`
+to the mobile lowercase vocabulary, the website sends legacy
+capitalized labels. Migration 14 adds a BEFORE INSERT/UPDATE
+trigger mapping labels to lowercase (unknown -> 'all'), keeps the
+mobile constraint, and maps back to the legacy label in
+`_product_json`. Sibling staging-only CHECK constraints audited —
+no other staff-RPC landmine (see migration header). Tests 90/90.
+Note: staff-added products default `customerVisible=false`, so
+they do not appear in the mobile shop (`customer_products` view)
+until visibility is flipped — behavior unchanged, decision pending.
