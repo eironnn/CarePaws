@@ -1,0 +1,21 @@
+# Secrets — never commit (this repo is public)
+.env
+.env.*
+!.env.example
+local.properties
+*.keystore
+keystore.properties
+
+# Android / Gradle
+.gradle/
+build/
+app/build/
+captures/
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store
+
+# Private provisioning links — never commit
+.local-tools/
